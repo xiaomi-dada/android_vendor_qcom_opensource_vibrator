@@ -143,6 +143,7 @@ private:
     static void composePlayThread(VibratorOL *vibrator,
                         const std::vector<CompositeEffect>& composite,
                         const std::shared_ptr<IVibratorCallback>& callback);
+    bool stopComposition();
     std::thread composeThread;
     int epollfd;
     int pipefd[2];

@@ -84,6 +84,8 @@ static const char HAPTICS_SYSFS[] = "/sys/class/qcom-haptics";
 
 static constexpr int32_t ComposeDelayMaxMs = 1000;
 static constexpr int32_t ComposeSizeMax = 256;
+/* The thread wakes up as soon as it is told to stop */
+static constexpr int32_t ComposeStopTimeoutMs = 500;
 
 enum composeEvent {
     STOP_COMPOSE = 0,
@@ -624,6 +626,9 @@ ndk::ScopedAStatus VibratorOL::on(int32_t timeoutMs,
     }
 
     ALOGD("Vibrator on for timeoutMs: %d", timeoutMs);
+    if (!stopComposition())
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
+
     if (ledVib.mDetected)
         ret = ledVib.on(timeoutMs);
     else
@@ -672,6 +677,9 @@ ndk::ScopedAStatus VibratorOL::perform(Effect effect, EffectStrength es, const s
 
     if (es != EffectStrength::LIGHT && es != EffectStrength::MEDIUM && es != EffectStrength::STRONG)
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+
+    if (!stopComposition())
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
 
     ret = ff.playEffect((static_cast<int>(effect)), es, &playLengthMs);
     if (ret != 0)
@@ -969,18 +977,54 @@ void VibratorOL::composePlayThread(VibratorOL *vibrator,
         }
     }
 
+    /*
+     * The framework may start the next vibration as soon as it is notified, so the
+     * thread must be done with the device and the pipe by then.
+     */
+    vibrator->inComposition = false;
+
     ALOGD("Notifying composite complete, playlength= %ld", playLengthMs);
     if (callback)
         callback->onComplete();
+}
 
-    vibrator->inComposition = false;
+/*
+ * Make sure that the last composePlayThread is done before a new vibration starts.
+ * Otherwise it could turn off the new vibration once it handles STOP_COMPOSE, and an
+ * event that it didn't read would stop the next composition right after it starts.
+ */
+bool VibratorOL::stopComposition() {
+    struct epoll_event events;
+    int status, timeoutMs = ComposeStopTimeoutMs;
+
+    if (epollfd == INVALID_VALUE)
+        return true;
+
+    if (inComposition) {
+        ALOGD("Last composePlayThread has not done yet, stop it manually");
+        off();
+
+        while (inComposition && timeoutMs-- > 0)
+            usleep(1000);
+
+        if (inComposition) {
+            ALOGE("wait for last composePlayThread done timeout");
+            return false;
+        }
+    }
+
+    /* Remove any stale event before triggering a new play */
+    while (epoll_wait(epollfd, &events, 1, 0) > 0) {
+        ALOGD("A stale event is cached in the pipe, remove it");
+        if (read(pipefd[0], &status, sizeof(int)) <= 0)
+            break;
+    }
+
+    return true;
 }
 
 ndk::ScopedAStatus VibratorOL::compose(const std::vector<CompositeEffect>& composite,
                                      const std::shared_ptr<IVibratorCallback>& callback) {
-    int status, nfd = 0, durationMs = 0, timeoutMs = 0;
-    struct epoll_event events;
-
     if (ledVib.mDetected || !ff.mSupportEffects)
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 
@@ -1001,40 +1045,10 @@ ndk::ScopedAStatus VibratorOL::compose(const std::vector<CompositeEffect>& compo
         if (std::find(supported.begin(), supported.end(), e.primitive) == supported.end()) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
-
-        getPrimitiveDuration(e.primitive, &durationMs);
-        timeoutMs += durationMs + e.delayMs;
     }
 
-    /*
-     * wait for 2 times of the play length timeout to make sure last play has been
-     * terminated successfully.
-     */
-    timeoutMs = (timeoutMs + 10) * 2;
-    /* Stop previous composition if it has not yet been completed */
-    if (inComposition) {
-        ALOGD("Last composePlayThread has not done yet, stop it manually");
-        off();
-
-        while (inComposition && timeoutMs--)
-            usleep(1000);
-
-        if (timeoutMs == 0) {
-            ALOGE("wait for last composePlayThread done timeout");
-            return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
-        }
-    }
-
-    /* Read the pipe again to remove any stale data before triggering a new play */
-    nfd = epoll_wait(epollfd, &events, 1, 0);
-    if (nfd == -1 && (errno != EINTR)) {
-        ALOGE("Failed to wait sleep playLengthMs, error=%d", errno);
+    if (!stopComposition())
         return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
-    }
-    if (nfd > 0) {
-        ALOGD("A stale event is cached in the pipe, remove it");
-        read(pipefd[0], &status, sizeof(int));
-    }
 
     inComposition = true;
     composeThread = std::thread(composePlayThread, this, composite, callback);
