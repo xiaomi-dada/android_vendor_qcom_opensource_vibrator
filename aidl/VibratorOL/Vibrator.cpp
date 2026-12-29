@@ -602,16 +602,17 @@ ndk::ScopedAStatus VibratorOL::off() {
         ret = ledVib.off();
     else
         ret = ff.off();
-    if (ret != 0)
-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
 
+    /* Stop the composition even if that failed, or it would play its next primitives */
     if (inComposition) {
-        ret = write(pipefd[1], &composeEven, sizeof(composeEven));
-        if (ret < 0) {
+        if (write(pipefd[1], &composeEven, sizeof(composeEven)) < 0) {
             ALOGE("Failed to send STOP_COMPOSE event");
             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
         }
     }
+
+    if (ret != 0)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
 
     return ndk::ScopedAStatus::ok();
 }
